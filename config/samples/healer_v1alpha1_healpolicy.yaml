@@ -1,0 +1,9 @@
+apiVersion: healer.ops.io/v1alpha1
+kind: HealPolicy
+metadata:
+  labels:
+    app.kubernetes.io/name: k8s-healer
+    app.kubernetes.io/managed-by: kustomize
+  name: healpolicy-sample
+spec:
+  # TODO(user): Add fields here

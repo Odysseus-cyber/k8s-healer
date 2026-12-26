@@ -18,11 +18,8 @@ package controller
 
 import (
 	"context"
-	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -33,6 +30,41 @@ import (
 
 	healerv1alpha1 "github.com/Odysseus-cyber/k8s-healer/api/v1alpha1"
 )
+
+// detectPodFault 检查 Pod 的所有容器状态，返回命中的故障类型；正常则返回空字符串
+func detectPodFault(pod *corev1.Pod) string {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.State.Waiting != nil {
+			// 1. 检查正在等待启动的异常（如 CrashLoopBackOff, ImagePullBackOff）
+			switch cs.State.Waiting.Reason {
+			case "CrashLoopBackOff":
+				return "CrashLoopBackOff"
+			case "ImagePullBackOff", "ErrImagePull":
+				return "ImagePullBackOff"
+			}
+		}
+
+		// 2. 检查当前或上一次终止的原因（如 OOMKilled）
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
+			return "OOMKilled"
+		}
+
+		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
+			return "OOMKilled"
+		}
+	}
+	return ""
+}
+
+// containsFault 判断检测到的故障是否在策略配置的 FaultTypes 列表中
+func containsFault(faultTypes []string, target string) bool {
+	for _, ft := range faultTypes {
+		if ft == target {
+			return true
+		}
+	}
+	return false
+}
 
 // HealPolicyReconciler reconciles a HealPolicy object
 type HealPolicyReconciler struct {
@@ -72,43 +104,41 @@ func (r *HealPolicyReconciler) findPoliciesForPod(ctx context.Context, obj clien
 // Reconcile records whether the policy's namespace contains failed Pods.
 func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
-	logger.Info("触发 Reconcile", "namespace", req.Namespace, "name", req.Name)
 
 	var policy healerv1alpha1.HealPolicy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !policy.DeletionTimestamp.IsZero() {
+
+	if !policy.Spec.Enabled {
+		logger.Info("策略未启用，跳过巡检", "policy", policy.Name)
 		return ctrl.Result{}, nil
 	}
 
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(policy.Namespace)); err != nil {
+	var podList corev1.PodList
+	if err := r.List(ctx, &podList, client.InNamespace(req.Namespace)); err != nil {
+		logger.Error(err, "获取 Pod 列表失败")
 		return ctrl.Result{}, err
 	}
-	failed := 0
-	for i := range pods.Items {
-		if pods.Items[i].Status.Phase == corev1.PodFailed {
-			failed++
+
+	for i := range podList.Items {
+		pod := &podList.Items[i]
+
+		if !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+
+		fault := detectPodFault(pod)
+		if fault != "" && containsFault(policy.Spec.FaultTypes, fault) {
+			logger.Info("捕获到异常 Pod!",
+				"policy", policy.Name,
+				"pod", pod.Name,
+				"fault", fault,
+				"plannedAction", policy.Spec.Action,
+			)
 		}
 	}
-
-	condition := metav1.Condition{
-		Type:               "PodsFailed",
-		Status:             metav1.ConditionFalse,
-		Reason:             "NoFailedPods",
-		Message:            "No Pods in the namespace are in the Failed phase",
-		ObservedGeneration: policy.Generation,
-	}
-	if failed > 0 {
-		condition.Status = metav1.ConditionTrue
-		condition.Reason = "FailedPodsFound"
-		condition.Message = fmt.Sprintf("Pods in the Failed phase: %d", failed)
-	}
-	if !meta.SetStatusCondition(&policy.Status.Conditions, condition) {
-		return ctrl.Result{}, nil
-	}
-	return ctrl.Result{}, client.IgnoreNotFound(r.Status().Update(ctx, &policy))
+	return ctrl.Result{}, nil
 }
 
 // SetupWithManager sets up the controller with the Manager.

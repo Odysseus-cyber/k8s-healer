@@ -18,9 +18,12 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
+	"github.com/Odysseus-cyber/k8s-healer/internal/collector"
 	"github.com/Odysseus-cyber/k8s-healer/internal/healer"
+	"github.com/Odysseus-cyber/k8s-healer/internal/notifier"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -72,9 +75,10 @@ func containsFault(faultTypes []string, target string) bool {
 func getTargetKey(pod *corev1.Pod) string {
 	if len(pod.OwnerReferences) > 0 {
 		owner := pod.OwnerReferences[0]
-		return owner.Kind + "/" + owner.Name
+		// 加上 UID，确保删掉重建的同名 ReplicaSet 不会被旧熔断记录误伤
+		return fmt.Sprintf("%s/%s/%s", owner.Kind, owner.Name, owner.UID)
 	}
-	return "Pod/" + pod.Name
+	return fmt.Sprintf("Pod/%s/%s", pod.Name, pod.UID)
 }
 
 // checkRateLimit 检查目标 Pod 是否允许被处理
@@ -131,8 +135,11 @@ func updateHealRecord(policy *healerv1alpha1.HealPolicy, targetKey string, fault
 // HealPolicyReconciler reconciles a HealPolicy object
 type HealPolicyReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
-	Healer *healer.Healer
+	Scheme    *runtime.Scheme
+	Healer    *healer.Healer
+	Collector *collector.Collector
+	Notifier  notifier.Notifier
+	Analyzer  notifier.Analyzer
 }
 
 func (r *HealPolicyReconciler) findPoliciesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -219,6 +226,20 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			continue
 		}
 
+		// 先采集故障现场（必须在删 Pod 之前）
+		evidence, err := r.Collector.Collect(ctx, pod, 50)
+		if err != nil {
+			logger.Error(err, "采集故障现场出错", "pod", pod.Name)
+		} else {
+			logger.Info(
+				"已采集故障现场",
+				"pod", pod.Name,
+				"eventCount", len(evidence.Events),
+				"logs", evidence.Logs,
+				"events", evidence.Events,
+			)
+		}
+
 		// 真正执行自愈动作
 		result, err := r.Healer.Execute(ctx, policy.Spec.Action, pod)
 		if err != nil {
@@ -233,6 +254,37 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			"fault", fault,
 			"result", result,
 		)
+
+		// 拼装诊断报告并推送告警（告警失败不影响后续更新 Status）
+		if policy.Spec.WebhookURL != "" && r.Notifier != nil {
+			report := &notifier.Report{
+				PolicyName:   policy.Name,
+				Namespace:    policy.Namespace,
+				PodName:      pod.Name,
+				TargetKey:    targetKey,
+				FaultType:    fault,
+				ActionResult: result,
+				Timestamp:    now,
+			}
+			if evidence != nil {
+				report.Logs = evidence.Logs
+				report.Events = evidence.Events
+			}
+			// 如果开启了大模型摘要，调用扩展口
+			if policy.Spec.EnableLLMSummary && r.Analyzer != nil {
+				if summary, err := r.Analyzer.Summarize(ctx, report); err != nil {
+					logger.Error(err, "生成大模型摘要失败，降级跳过", "pod", pod.Name)
+				} else {
+					report.LLMSummary = summary
+				}
+			}
+
+			if err := r.Notifier.Send(ctx, policy.Spec.WebhookURL, report); err != nil {
+				logger.Error(err, "发送 Webhook 告警失败", "url", policy.Spec.WebhookURL)
+			} else {
+				logger.Info("告警报告已推送成功", "url", policy.Spec.WebhookURL, "pod", pod.Name)
+			}
+		}
 
 		// 更新内存中的 Status 记录
 		updateHealRecord(&policy, targetKey, fault, now)

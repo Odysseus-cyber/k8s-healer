@@ -54,6 +54,14 @@ type HealPolicySpec struct {
 	// +kubebuilder:default=3
 	// +kubebuilder:validation:Minimum=1
 	MaxRetries int32 `json:"maxRetries,omitempty"`
+
+	// 告警推送 Webhook 地址（为空则不推送）
+	// +optional
+	WebhookURL string `json:"webhookURL,omitempty"`
+
+	// 是否开启大模型根因摘要
+	// +kubebuilder:default=false
+	EnableLLMSummary bool `json:"enableLLMSummary,omitempty"`
 }
 
 type TargetHealRecord struct {

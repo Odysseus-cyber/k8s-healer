@@ -21,7 +21,11 @@ import (
 	"flag"
 	"os"
 
+	"github.com/Odysseus-cyber/k8s-healer/internal/collector"
 	"github.com/Odysseus-cyber/k8s-healer/internal/healer"
+	"github.com/Odysseus-cyber/k8s-healer/internal/notifier"
+	"k8s.io/client-go/kubernetes"
+
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -183,10 +187,19 @@ func main() {
 		os.Exit(1)
 	}
 
+	clientse, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to create kubernetes clientset")
+		os.Exit(1)
+	}
+
 	if err := (&controller.HealPolicyReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-		Healer: healer.New(mgr.GetClient()),
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Healer:    healer.New(mgr.GetClient()),
+		Collector: collector.New(clientse),
+		Notifier:  notifier.NewWebhookNotifier(),
+		Analyzer:  notifier.NewStubAnalyzer(),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "healpolicy")
 		os.Exit(1)

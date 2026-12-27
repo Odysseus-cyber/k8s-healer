@@ -69,9 +69,17 @@ func containsFault(faultTypes []string, target string) bool {
 	return false
 }
 
+func getTargetKey(pod *corev1.Pod) string {
+	if len(pod.OwnerReferences) > 0 {
+		owner := pod.OwnerReferences[0]
+		return owner.Kind + "/" + owner.Name
+	}
+	return "Pod/" + pod.Name
+}
+
 // checkRateLimit 检查目标 Pod 是否允许被处理
 // 返回值：allowed（是否允许）、reason（跳过的原因）
-func checkRateLimit(policy *healerv1alpha1.HealPolicy, podName string, now time.Time) (bool, string) {
+func checkRateLimit(policy *healerv1alpha1.HealPolicy, targetKey string, now time.Time) (bool, string) {
 	cooldown := time.Duration(policy.Spec.CooldownSeconds) * time.Second
 	if cooldown <= 0 {
 		cooldown = 60 * time.Second
@@ -82,7 +90,7 @@ func checkRateLimit(policy *healerv1alpha1.HealPolicy, podName string, now time.
 	}
 	// 1. 检查是否达到最大重试次数（熔断）
 	for _, rec := range policy.Status.Records {
-		if rec.TargetName != podName {
+		if rec.TargetName != targetKey {
 			continue
 		}
 		if rec.RetryCount >= maxRetries {
@@ -98,11 +106,11 @@ func checkRateLimit(policy *healerv1alpha1.HealPolicy, podName string, now time.
 }
 
 // updateHealRecord 在内存中的 policy.Status 里记录本次处理
-func updateHealRecord(policy *healerv1alpha1.HealPolicy, podName string, fault string, now time.Time) {
+func updateHealRecord(policy *healerv1alpha1.HealPolicy, targetKey string, fault string, now time.Time) {
 	policy.Status.TotalHealedCount++
 
 	for i := range policy.Status.Records {
-		if policy.Status.Records[i].TargetName == podName {
+		if policy.Status.Records[i].TargetName == targetKey {
 			policy.Status.Records[i].FaultType = fault
 			policy.Status.Records[i].RetryCount++
 			policy.Status.Records[i].LastHealTime = metav1.NewTime(now)
@@ -112,7 +120,7 @@ func updateHealRecord(policy *healerv1alpha1.HealPolicy, podName string, fault s
 
 	// 如果是第一次遇到这个故障 Pod，追加一条新记录
 	policy.Status.Records = append(policy.Status.Records, healerv1alpha1.TargetHealRecord{
-		TargetName:   podName,
+		TargetName:   targetKey,
 		FaultType:    fault,
 		RetryCount:   1,
 		LastHealTime: metav1.NewTime(now),
@@ -197,8 +205,10 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			continue
 		}
 
+		targetKey := getTargetKey(pod)
+
 		// 检查防抖冷却与最大重试次数
-		allowed, reason := checkRateLimit(&policy, pod.Name, now)
+		allowed, reason := checkRateLimit(&policy, targetKey, now)
 		if !allowed {
 			logger.Info(
 				"跳过异常 Pod",
@@ -209,20 +219,23 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			continue
 		}
 
+		// 真正执行自愈动作
 		result, err := r.Healer.Execute(ctx, policy.Spec.Action, pod)
 		if err != nil {
 			logger.Error(err, "自愈执行失败", "pod", pod.Name, "action", policy.Spec.Action)
 		}
+
 		logger.Info(
 			"自愈执行成功",
 			"policy", policy.Name,
 			"pod", pod.Name,
+			"targetKey", targetKey,
 			"fault", fault,
 			"result", result,
 		)
 
 		// 更新内存中的 Status 记录
-		updateHealRecord(&policy, pod.Name, fault, now)
+		updateHealRecord(&policy, targetKey, fault, now)
 		statusChanged = true
 	}
 

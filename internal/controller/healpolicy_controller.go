@@ -20,6 +20,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/Odysseus-cyber/k8s-healer/internal/healer"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -123,6 +124,7 @@ func updateHealRecord(policy *healerv1alpha1.HealPolicy, podName string, fault s
 type HealPolicyReconciler struct {
 	client.Client
 	Scheme *runtime.Scheme
+	Healer *healer.Healer
 }
 
 func (r *HealPolicyReconciler) findPoliciesForPod(ctx context.Context, obj client.Object) []reconcile.Request {
@@ -207,11 +209,16 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			continue
 		}
 
-		logger.Info("捕获到异常 Pod!",
+		result, err := r.Healer.Execute(ctx, policy.Spec.Action, pod)
+		if err != nil {
+			logger.Error(err, "自愈执行失败", "pod", pod.Name, "action", policy.Spec.Action)
+		}
+		logger.Info(
+			"自愈执行成功",
 			"policy", policy.Name,
 			"pod", pod.Name,
 			"fault", fault,
-			"plannedAction", policy.Spec.Action,
+			"result", result,
 		)
 
 		// 更新内存中的 Status 记录

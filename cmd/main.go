@@ -21,6 +21,7 @@ import (
 	"flag"
 	"os"
 
+	"github.com/Odysseus-cyber/k8s-healer/internal/healer"
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
@@ -185,6 +186,7 @@ func main() {
 	if err := (&controller.HealPolicyReconciler{
 		Client: mgr.GetClient(),
 		Scheme: mgr.GetScheme(),
+		Healer: healer.New(mgr.GetClient()),
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "healpolicy")
 		os.Exit(1)

@@ -44,6 +44,23 @@ type HealPolicySpec struct {
 	// 触发故障后的动作，如 NotifyOnly、DeletePod
 	// +kubebuilder:default=notifyOnly
 	Action string `json:"action"`
+
+	// 同一 Pod 两次处理的最小冷却时间（秒）
+	// +kubebuilder:default=60
+	// +kubebuilder:validation:Minimum=5
+	CooldownSeconds int32 `json:"cooldownSeconds,omitempty"`
+
+	// 单个 Pod 最大连续处理次数，超过后停止处理（熔断）
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=1
+	MaxRetries int32 `json:"maxRetries,omitempty"`
+}
+
+type TargetHealRecord struct {
+	TargetName   string      `json:"targetName"`
+	FaultType    string      `json:"faultType"`
+	RetryCount   int32       `json:"retryCount"`
+	LastHealTime metav1.Time `json:"lastHealTime"`
 }
 
 // HealPolicyStatus defines the observed state of HealPolicy.
@@ -63,10 +80,12 @@ type HealPolicyStatus struct {
 	// - "Degraded": the resource failed to reach or maintain its desired state
 	//
 	// The status of each condition is one of True, False, or Unknown.
-	// +listType=map
-	// +listMapKey=type
+	// 累计触发处理的总次数
+	TotalHealedCount int64 `json:"totalHealedCount,omitempty"`
+
+	// 各故障目标的防抖与重试记录
 	// +optional
-	Conditions []metav1.Condition `json:"conditions,omitempty"`
+	Records []TargetHealRecord `json:"records,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -43,6 +43,12 @@ spec:
                 default: notifyOnly
                 description: 触发故障后的动作，如 NotifyOnly、DeletePod
                 type: string
+              cooldownSeconds:
+                default: 60
+                description: 同一 Pod 两次处理的最小冷却时间（秒）
+                format: int32
+                minimum: 5
+                type: integer
               enabled:
                 default: true
                 description: 策略总开关
@@ -53,6 +59,12 @@ spec:
                   type: string
                 minItems: 1
                 type: array
+              maxRetries:
+                default: 3
+                description: 单个 Pod 最大连续处理次数，超过后停止处理（熔断）
+                format: int32
+                minimum: 1
+                type: integer
             required:
             - action
             - faultTypes
@@ -60,7 +72,28 @@ spec:
           status:
             description: status defines the observed state of HealPolicy
             properties:
-              conditions:
+              records:
+                description: 各故障目标的防抖与重试记录
+                items:
+                  properties:
+                    faultType:
+                      type: string
+                    lastHealTime:
+                      format: date-time
+                      type: string
+                    retryCount:
+                      format: int32
+                      type: integer
+                    targetName:
+                      type: string
+                  required:
+                  - faultType
+                  - lastHealTime
+                  - retryCount
+                  - targetName
+                  type: object
+                type: array
+              totalHealedCount:
                 description: |-
                   conditions represent the current state of the HealPolicy resource.
                   Each condition has a unique type and reflects the status of a specific aspect of the resource.
@@ -71,64 +104,9 @@ spec:
                   - "Degraded": the resource failed to reach or maintain its desired state
 
                   The status of each condition is one of True, False, or Unknown.
-                items:
-                  description: Condition contains details for one aspect of the current
-                    state of this API Resource.
-                  properties:
-                    lastTransitionTime:
-                      description: |-
-                        lastTransitionTime is the last time the condition transitioned from one status to another.
-                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
-                      format: date-time
-                      type: string
-                    message:
-                      description: |-
-                        message is a human readable message indicating details about the transition.
-                        This may be an empty string.
-                      maxLength: 32768
-                      type: string
-                    observedGeneration:
-                      description: |-
-                        observedGeneration represents the .metadata.generation that the condition was set based upon.
-                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
-                        with respect to the current state of the instance.
-                      format: int64
-                      minimum: 0
-                      type: integer
-                    reason:
-                      description: |-
-                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
-                        Producers of specific condition types may define expected values and meanings for this field,
-                        and whether the values are considered a guaranteed API.
-                        The value should be a CamelCase string.
-                        This field may not be empty.
-                      maxLength: 1024
-                      minLength: 1
-                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
-                      type: string
-                    status:
-                      description: status of the condition, one of True, False, Unknown.
-                      enum:
-                      - "True"
-                      - "False"
-                      - Unknown
-                      type: string
-                    type:
-                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
-                      maxLength: 316
-                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
-                      type: string
-                  required:
-                  - lastTransitionTime
-                  - message
-                  - reason
-                  - status
-                  - type
-                  type: object
-                type: array
-                x-kubernetes-list-map-keys:
-                - type
-                x-kubernetes-list-type: map
+                  累计触发处理的总次数
+                format: int64
+                type: integer
             type: object
         required:
         - spec

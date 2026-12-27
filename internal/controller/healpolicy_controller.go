@@ -18,8 +18,10 @@ package controller
 
 import (
 	"context"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -66,6 +68,57 @@ func containsFault(faultTypes []string, target string) bool {
 	return false
 }
 
+// checkRateLimit 检查目标 Pod 是否允许被处理
+// 返回值：allowed（是否允许）、reason（跳过的原因）
+func checkRateLimit(policy *healerv1alpha1.HealPolicy, podName string, now time.Time) (bool, string) {
+	cooldown := time.Duration(policy.Spec.CooldownSeconds) * time.Second
+	if cooldown <= 0 {
+		cooldown = 60 * time.Second
+	}
+	maxRetries := policy.Spec.MaxRetries
+	if maxRetries < 0 {
+		maxRetries = 3
+	}
+	// 1. 检查是否达到最大重试次数（熔断）
+	for _, rec := range policy.Status.Records {
+		if rec.TargetName != podName {
+			continue
+		}
+		if rec.RetryCount >= maxRetries {
+			return false, "已经达到最大重试次数，触发熔断"
+		}
+		// 2. 检查是否在冷却窗口内（防抖）
+		elapsed := now.Sub(rec.LastHealTime.Time)
+		if elapsed < cooldown {
+			return false, "处于冷却窗口内，跳过本次处理"
+		}
+	}
+	return true, ""
+}
+
+// updateHealRecord 在内存中的 policy.Status 里记录本次处理
+func updateHealRecord(policy *healerv1alpha1.HealPolicy, podName string, fault string, now time.Time) {
+	policy.Status.TotalHealedCount++
+
+	for i := range policy.Status.Records {
+		if policy.Status.Records[i].TargetName == podName {
+			policy.Status.Records[i].FaultType = fault
+			policy.Status.Records[i].RetryCount++
+			policy.Status.Records[i].LastHealTime = metav1.NewTime(now)
+			return
+		}
+	}
+
+	// 如果是第一次遇到这个故障 Pod，追加一条新记录
+	policy.Status.Records = append(policy.Status.Records, healerv1alpha1.TargetHealRecord{
+		TargetName:   podName,
+		FaultType:    fault,
+		RetryCount:   1,
+		LastHealTime: metav1.NewTime(now),
+	})
+
+}
+
 // HealPolicyReconciler reconciles a HealPolicy object
 type HealPolicyReconciler struct {
 	client.Client
@@ -105,39 +158,75 @@ func (r *HealPolicyReconciler) findPoliciesForPod(ctx context.Context, obj clien
 func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := log.FromContext(ctx)
 
+	// 获取触发本次 Reconcile 的 HealPolicy
 	var policy healerv1alpha1.HealPolicy
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
+		// 如果策略已经被删除了，直接忽略，不要报错重试
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
+	// 如果策略总开关关闭，直接跳过
 	if !policy.Spec.Enabled {
 		logger.Info("策略未启用，跳过巡检", "policy", policy.Name)
 		return ctrl.Result{}, nil
 	}
 
+	// 查出同 Namespace 下的所有 Pod
 	var podList corev1.PodList
 	if err := r.List(ctx, &podList, client.InNamespace(req.Namespace)); err != nil {
 		logger.Error(err, "获取 Pod 列表失败")
 		return ctrl.Result{}, err
 	}
 
+	// 遍历巡检，找出命中策略的异常 Pod
+	now := time.Now()
+	statusChanged := false
+
 	for i := range podList.Items {
 		pod := &podList.Items[i]
 
+		// 正在删除中的 Pod 不处理
 		if !pod.DeletionTimestamp.IsZero() {
 			continue
 		}
 
 		fault := detectPodFault(pod)
-		if fault != "" && containsFault(policy.Spec.FaultTypes, fault) {
-			logger.Info("捕获到异常 Pod!",
-				"policy", policy.Name,
+		if fault == "" || !containsFault(policy.Spec.FaultTypes, fault) {
+			continue
+		}
+
+		// 检查防抖冷却与最大重试次数
+		allowed, reason := checkRateLimit(&policy, pod.Name, now)
+		if !allowed {
+			logger.Info(
+				"跳过异常 Pod",
 				"pod", pod.Name,
 				"fault", fault,
-				"plannedAction", policy.Spec.Action,
+				"reason", reason,
 			)
+			continue
+		}
+
+		logger.Info("捕获到异常 Pod!",
+			"policy", policy.Name,
+			"pod", pod.Name,
+			"fault", fault,
+			"plannedAction", policy.Spec.Action,
+		)
+
+		// 更新内存中的 Status 记录
+		updateHealRecord(&policy, pod.Name, fault, now)
+		statusChanged = true
+	}
+
+	// 只有状态发生变化时，才向 API Server 提交 Status 更新（注意要用 r.Status().Update）
+	if statusChanged {
+		if err := r.Status().Update(ctx, &policy); err != nil {
+			logger.Error(err, "更新 HealPolicy Status 失败")
+			return ctrl.Result{}, err
 		}
 	}
+
 	return ctrl.Result{}, nil
 }
 

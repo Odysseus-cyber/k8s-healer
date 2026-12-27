@@ -30,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -132,6 +133,8 @@ func updateHealRecord(policy *healerv1alpha1.HealPolicy, targetKey string, fault
 
 }
 
+const healPolicyFinalizer = "healer.ops.io/finalizer"
+
 // HealPolicyReconciler reconciles a HealPolicy object
 type HealPolicyReconciler struct {
 	client.Client
@@ -180,6 +183,41 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if err := r.Get(ctx, req.NamespacedName, &policy); err != nil {
 		// 如果策略已经被删除了，直接忽略，不要报错重试
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+
+	// 处理 Finalizer 生命周期
+	if policy.DeletionTimestamp.IsZero() {
+		// 资源未被删除：如果还没有贴封条，先贴上封条并更新
+		if !controllerutil.ContainsFinalizer(&policy, healPolicyFinalizer) {
+			controllerutil.AddFinalizer(&policy, healPolicyFinalizer)
+			if err := r.Update(ctx, &policy); err != nil {
+				logger.Error(err, "添加 Finalizer 失败")
+				return ctrl.Result{}, err
+			}
+			// Update 会立刻触发下一次 Reconcile, 这里直接返回即可
+			return ctrl.Result{}, nil
+		}
+	} else {
+		// 资源正在被删除 （DeletionTimestamp 不为空）
+		if controllerutil.ContainsFinalizer(&policy, healPolicyFinalizer) {
+			// 执行删除前的优雅清理（例如打印审计日志、未来可在这里清理 Prometheus 指标或发下线通知）
+			logger.Info(
+				"正在执行 HealPolicy 删除前清理",
+				"policy", policy.Name,
+				"totalHealedCount", policy.Status.TotalHealedCount,
+			)
+
+			// 清理完成，撕掉封条
+			controllerutil.RemoveFinalizer(&policy, healPolicyFinalizer)
+			if err := r.Update(ctx, &policy); err != nil {
+				logger.Error(err, "移除 Finalizer 失败")
+				return ctrl.Result{}, err
+			}
+			logger.Info("Finalizer 已移除，资源将由 K8s 彻底删除", "policy", policy.Name)
+
+		}
+		// 正在删除的资源不再继续巡检 Pod
+		return ctrl.Result{}, nil
 	}
 
 	// 如果策略总开关关闭，直接跳过

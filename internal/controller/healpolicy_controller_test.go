@@ -43,7 +43,7 @@ var _ = Describe("HealPolicy Controller", func() {
 	podKey := types.NamespacedName{Name: podName, Namespace: namespace}
 
 	AfterEach(func() {
-
+		// 每个用例结束后清理测试资源
 		policy := &healerv1alpha1.HealPolicy{}
 		if err := k8sClient.Get(ctx, podKey, policy); err == nil {
 			controllerutil.RemoveFinalizer(policy, healPolicyFinalizer)
@@ -57,6 +57,7 @@ var _ = Describe("HealPolicy Controller", func() {
 	})
 
 	It("应该自动添加 Finalizer、删除 CrashLoopBackOff Pod 并更新 Status", func() {
+		// 创建一个 HealPolicy
 		policy := &healerv1alpha1.HealPolicy{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      policyName,
@@ -72,6 +73,7 @@ var _ = Describe("HealPolicy Controller", func() {
 		}
 		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 
+		// 创建一个模拟的 CrashLoopBackOff Pod（先创建，再更新它的 Status）
 		pod := &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      podName,
@@ -95,12 +97,14 @@ var _ = Describe("HealPolicy Controller", func() {
 		}
 		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
+		// 初始化被测试的 Reconciler （不注入 Collector 和 Notifier, 专注测核心状态机与自愈）
 		reconciler := &HealPolicyReconciler{
 			Client: k8sClient,
 			Scheme: k8sClient.Scheme(),
 			Healer: healer.New(k8sClient),
 		}
 
+		// 第一次 Reconcile: 应该贴上 Finalizer
 		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: policyKey})
 		Expect(err).NotTo(HaveOccurred())
 
@@ -108,13 +112,16 @@ var _ = Describe("HealPolicy Controller", func() {
 		Expect(k8sClient.Get(ctx, policyKey, updatePolicy)).To(Succeed())
 		Expect(controllerutil.ContainsFinalizer(updatePolicy, healPolicyFinalizer)).To(BeTrue())
 
+		// 第二次 Reconcile：应该识别故障、删掉 Pod 并把 TotalHealedCount 更新为 1
 		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: policyKey})
 		Expect(err).NotTo(HaveOccurred())
 
+		// 验证 Pod 已被删除
 		checkPod := &corev1.Pod{}
 		err = k8sClient.Get(ctx, podKey, checkPod)
 		Expect(apierrors.IsNotFound(err)).To(BeTrue())
 
+		// 验证 Status 已持久化记录
 		Expect(k8sClient.Get(ctx, policyKey, updatePolicy)).To(Succeed())
 		Expect(updatePolicy.Status.TotalHealedCount).To(Equal(int64(1)))
 		Expect(updatePolicy.Status.Records).To(HaveLen(1))

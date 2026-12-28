@@ -7,10 +7,26 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods
+  - events
   verbs:
+  - get
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - delete
+  - get
+  - list
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods/log
+  verbs:
+  - get
 - apiGroups:
   - healer.ops.io
   resources:

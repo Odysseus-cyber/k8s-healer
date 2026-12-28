@@ -1,5 +1,6 @@
 /*
 Copyright 2026.
+Copyright 2026.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -23,7 +24,9 @@ import (
 
 	"github.com/Odysseus-cyber/k8s-healer/internal/collector"
 	"github.com/Odysseus-cyber/k8s-healer/internal/healer"
+	"github.com/Odysseus-cyber/k8s-healer/internal/metrics"
 	"github.com/Odysseus-cyber/k8s-healer/internal/notifier"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -99,12 +102,12 @@ func checkRateLimit(policy *healerv1alpha1.HealPolicy, targetKey string, now tim
 			continue
 		}
 		if rec.RetryCount >= maxRetries {
-			return false, "已经达到最大重试次数，触发熔断"
+			return false, "max_retries"
 		}
 		// 2. 检查是否在冷却窗口内（防抖）
 		elapsed := now.Sub(rec.LastHealTime.Time)
 		if elapsed < cooldown {
-			return false, "处于冷却窗口内，跳过本次处理"
+			return false, "cooldown"
 		}
 	}
 	return true, ""
@@ -169,7 +172,9 @@ func (r *HealPolicyReconciler) findPoliciesForPod(ctx context.Context, obj clien
 
 }
 
-// +kubebuilder:rbac:groups="",resources=pods,verbs=list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=pods/log,verbs=get
+// +kubebuilder:rbac:groups="",resources=events,verbs=get;list;watch
 // +kubebuilder:rbac:groups=healer.ops.io,resources=healpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=healer.ops.io,resources=healpolicies/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=healer.ops.io,resources=healpolicies/finalizers,verbs=update
@@ -206,6 +211,14 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				"policy", policy.Name,
 				"totalHealedCount", policy.Status.TotalHealedCount,
 			)
+			metrics.HealActionTotal.DeletePartialMatch(prometheus.Labels{
+				"policy":    policy.Name,
+				"namespace": policy.Namespace,
+			})
+			metrics.HealSkippedTotal.DeletePartialMatch(prometheus.Labels{
+				"policy":    policy.Name,
+				"namespace": policy.Namespace,
+			})
 
 			// 清理完成，撕掉封条
 			controllerutil.RemoveFinalizer(&policy, healPolicyFinalizer)
@@ -261,27 +274,34 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 				"fault", fault,
 				"reason", reason,
 			)
+			metrics.HealSkippedTotal.WithLabelValues(policy.Name, policy.Namespace, reason).Inc()
 			continue
 		}
 
 		// 先采集故障现场（必须在删 Pod 之前）
-		evidence, err := r.Collector.Collect(ctx, pod, 50)
-		if err != nil {
-			logger.Error(err, "采集故障现场出错", "pod", pod.Name)
-		} else {
-			logger.Info(
-				"已采集故障现场",
-				"pod", pod.Name,
-				"eventCount", len(evidence.Events),
-				"logs", evidence.Logs,
-				"events", evidence.Events,
-			)
+		var evidence *collector.Evidence
+		if r.Collector != nil {
+			var err error
+			evidence, err = r.Collector.Collect(ctx, pod, 50)
+			if err != nil {
+				logger.Error(err, "采集故障现场出错", "pod", pod.Name)
+			} else {
+				logger.Info(
+					"已采集故障现场",
+					"pod", pod.Name,
+					"eventCount", len(evidence.Events),
+					"logs", evidence.Logs,
+					"events", evidence.Events,
+				)
+			}
 		}
 
 		// 真正执行自愈动作
 		result, err := r.Healer.Execute(ctx, policy.Spec.Action, pod)
 		if err != nil {
 			logger.Error(err, "自愈执行失败", "pod", pod.Name, "action", policy.Spec.Action)
+			metrics.HealActionTotal.WithLabelValues(policy.Name, policy.Namespace, fault, policy.Spec.Action, "error").Inc()
+			continue
 		}
 
 		logger.Info(
@@ -292,6 +312,7 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			"fault", fault,
 			"result", result,
 		)
+		metrics.HealActionTotal.WithLabelValues(policy.Name, policy.Namespace, fault, policy.Spec.Action, "success").Inc()
 
 		// 拼装诊断报告并推送告警（告警失败不影响后续更新 Status）
 		if policy.Spec.WebhookURL != "" && r.Notifier != nil {

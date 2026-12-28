@@ -19,69 +19,104 @@ package controller
 import (
 	"context"
 
+	healerv1alpha1 "github.com/Odysseus-cyber/k8s-healer/api/v1alpha1"
+	"github.com/Odysseus-cyber/k8s-healer/internal/healer"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	healerv1alpha1 "github.com/Odysseus-cyber/k8s-healer/api/v1alpha1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 var _ = Describe("HealPolicy Controller", func() {
-	Context("When reconciling a resource", func() {
-		const (
-			resourceName      = "test-resource"
-			resourceNamespace = "default"
-		)
+	const (
+		policyName = "test-heal-policy"
+		podName    = "test-crash-pod"
+		namespace  = "default"
+	)
 
-		ctx := context.Background()
+	ctx := context.Background()
+	policyKey := types.NamespacedName{Name: policyName, Namespace: namespace}
+	podKey := types.NamespacedName{Name: podName, Namespace: namespace}
 
-		typeNamespacedName := types.NamespacedName{
-			Name:      resourceName,
-			Namespace: resourceNamespace,
+	AfterEach(func() {
+
+		policy := &healerv1alpha1.HealPolicy{}
+		if err := k8sClient.Get(ctx, podKey, policy); err == nil {
+			controllerutil.RemoveFinalizer(policy, healPolicyFinalizer)
+			_ = k8sClient.Update(ctx, policy)
+			_ = k8sClient.Delete(ctx, policy)
 		}
-		healpolicy := &healerv1alpha1.HealPolicy{}
+		pod := &corev1.Pod{}
+		if err := k8sClient.Get(ctx, podKey, pod); err == nil {
+			_ = k8sClient.Delete(ctx, pod)
+		}
+	})
 
-		BeforeEach(func() {
-			By("creating the custom resource for the Kind HealPolicy")
-			err := k8sClient.Get(ctx, typeNamespacedName, healpolicy)
-			if err != nil && errors.IsNotFound(err) {
-				resource := &healerv1alpha1.HealPolicy{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      resourceName,
-						Namespace: resourceNamespace,
-					},
-					// TODO(user): Specify other spec details if needed.
-				}
-				Expect(k8sClient.Create(ctx, resource)).To(Succeed())
-			}
-		})
+	It("应该自动添加 Finalizer、删除 CrashLoopBackOff Pod 并更新 Status", func() {
+		policy := &healerv1alpha1.HealPolicy{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      policyName,
+				Namespace: namespace,
+			},
+			Spec: healerv1alpha1.HealPolicySpec{
+				Enabled:         true,
+				FaultTypes:      []string{"CrashLoopBackOff"},
+				Action:          "DeletePod",
+				CooldownSeconds: 20,
+				MaxRetries:      2,
+			},
+		}
+		Expect(k8sClient.Create(ctx, policy)).To(Succeed())
 
-		AfterEach(func() {
-			// TODO(user): Cleanup logic after each test, like removing the resource instance.
-			resource := &healerv1alpha1.HealPolicy{}
-			err := k8sClient.Get(ctx, typeNamespacedName, resource)
-			Expect(err).NotTo(HaveOccurred())
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      podName,
+				Namespace: namespace,
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{
+					{Name: "app", Image: "busybox"},
+				},
+			},
+		}
+		Expect(k8sClient.Create(ctx, pod)).To(Succeed())
 
-			By("Cleanup the specific resource instance HealPolicy")
-			Expect(k8sClient.Delete(ctx, resource)).To(Succeed())
-		})
-		It("should successfully reconcile the resource", func() {
-			By("Reconciling the created resource")
-			controllerReconciler := &HealPolicyReconciler{
-				Client: k8sClient,
-				Scheme: k8sClient.Scheme(),
-			}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+			{
+				Name: "app",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"},
+				},
+			},
+		}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
 
-			_, err := controllerReconciler.Reconcile(ctx, reconcile.Request{
-				NamespacedName: typeNamespacedName,
-			})
-			Expect(err).NotTo(HaveOccurred())
-			// TODO(user): Add more specific assertions depending on your controller's reconciliation logic.
-			// Example: If you expect a certain status condition after reconciliation, verify it here.
-		})
+		reconciler := &HealPolicyReconciler{
+			Client: k8sClient,
+			Scheme: k8sClient.Scheme(),
+			Healer: healer.New(k8sClient),
+		}
+
+		_, err := reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: policyKey})
+		Expect(err).NotTo(HaveOccurred())
+
+		updatePolicy := &healerv1alpha1.HealPolicy{}
+		Expect(k8sClient.Get(ctx, policyKey, updatePolicy)).To(Succeed())
+		Expect(controllerutil.ContainsFinalizer(updatePolicy, healPolicyFinalizer)).To(BeTrue())
+
+		_, err = reconciler.Reconcile(ctx, reconcile.Request{NamespacedName: policyKey})
+		Expect(err).NotTo(HaveOccurred())
+
+		checkPod := &corev1.Pod{}
+		err = k8sClient.Get(ctx, podKey, checkPod)
+		Expect(apierrors.IsNotFound(err)).To(BeTrue())
+
+		Expect(k8sClient.Get(ctx, policyKey, updatePolicy)).To(Succeed())
+		Expect(updatePolicy.Status.TotalHealedCount).To(Equal(int64(1)))
+		Expect(updatePolicy.Status.Records).To(HaveLen(1))
 	})
 })

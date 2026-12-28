@@ -315,29 +315,32 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		metrics.HealActionTotal.WithLabelValues(policy.Name, policy.Namespace, fault, policy.Spec.Action, "success").Inc()
 
 		// 拼装诊断报告并推送告警（告警失败不影响后续更新 Status）
-		if policy.Spec.WebhookURL != "" && r.Notifier != nil {
-			report := &notifier.Report{
-				PolicyName:   policy.Name,
-				Namespace:    policy.Namespace,
-				PodName:      pod.Name,
-				TargetKey:    targetKey,
-				FaultType:    fault,
-				ActionResult: result,
-				Timestamp:    now,
-			}
-			if evidence != nil {
-				report.Logs = evidence.Logs
-				report.Events = evidence.Events
-			}
-			// 如果开启了大模型摘要，调用扩展口
-			if policy.Spec.EnableLLMSummary && r.Analyzer != nil {
-				if summary, err := r.Analyzer.Summarize(ctx, report); err != nil {
-					logger.Error(err, "生成大模型摘要失败，降级跳过", "pod", pod.Name)
-				} else {
-					report.LLMSummary = summary
-				}
-			}
+		report := &notifier.Report{
+			PolicyName:   policy.Name,
+			Namespace:    policy.Namespace,
+			PodName:      pod.Name,
+			TargetKey:    targetKey,
+			FaultType:    fault,
+			ActionResult: result,
+			Timestamp:    now,
+		}
 
+		if evidence != nil {
+			report.Logs = evidence.Logs
+			report.Events = evidence.Events
+		}
+
+		// 如果开启了大模型摘要，调用扩展口
+		if policy.Spec.EnableLLMSummary && r.Analyzer != nil {
+			if summary, err := r.Analyzer.Summarize(ctx, report); err != nil {
+				logger.Error(err, "生成大模型摘要失败，降级跳过", "pod", pod.Name)
+			} else {
+				report.LLMSummary = summary
+				logger.Info("AI 根因分析完成", "pod", pod.Name, "summary", summary)
+			}
+		}
+
+		if policy.Spec.WebhookURL != "" && r.Notifier != nil {
 			if err := r.Notifier.Send(ctx, policy.Spec.WebhookURL, report); err != nil {
 				logger.Error(err, "发送 Webhook 告警失败", "url", policy.Spec.WebhookURL)
 			} else {

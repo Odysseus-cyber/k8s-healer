@@ -193,13 +193,22 @@ func main() {
 		os.Exit(1)
 	}
 
+	var analyzer notifier.Analyzer = notifier.NewStubAnalyzer()
+	if baseURL := os.Getenv("LLM_BASE_URL"); baseURL != "" {
+		model := os.Getenv("LLM_MODEL")
+		if model == "" {
+			model = "gemma3:1b"
+		}
+		analyzer = notifier.NewLLMAnalyzer(baseURL, os.Getenv("LLM_API_KEY"), model)
+		setupLog.Info("已启用大模型根因分析器", "baseURL", baseURL, "model", model)
+	}
 	if err := (&controller.HealPolicyReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		Healer:    healer.New(mgr.GetClient()),
 		Collector: collector.New(clientse),
 		Notifier:  notifier.NewWebhookNotifier(),
-		Analyzer:  notifier.NewStubAnalyzer(),
+		Analyzer:  analyzer,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "healpolicy")
 		os.Exit(1)

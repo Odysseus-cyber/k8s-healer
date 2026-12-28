@@ -28,19 +28,25 @@ func New(clientset kubernetes.Interface) *Collector {
 }
 
 // Collect 采集制定 Pod 的末尾日志和相关 K8s Events
-func (c *Collector) Collect(ctx context.Context, pod *corev1.Pod, tailLines int64) (*Evidence, error) {
+func (c *Collector) Collect(ctx context.Context, pod *corev1.Pod, containerName string, tailLines int64) (*Evidence, error) {
 	if tailLines <= 0 {
 		tailLines = 50
+	}
+
+	// 仅在外部未传容器名时兜底取第一个容器，同时方便日志报错展示具体容器名
+	targetContainer := containerName
+	if targetContainer == "" && len(pod.Spec.Containers) > 0 {
+		targetContainer = pod.Spec.Containers[0].Name
 	}
 
 	ev := &Evidence{}
 
 	// 采集容器日志（优先拉取上一次崩溃的容器日志，失败则降级拉取当前日志）
-	logs, err := c.fetchPodLogs(ctx, pod, tailLines, true)
+	logs, err := c.fetchPodLogs(ctx, pod, targetContainer, tailLines, true)
 	if err != nil || logs == "" {
-		logs, err = c.fetchPodLogs(ctx, pod, tailLines, false)
+		logs, err = c.fetchPodLogs(ctx, pod, targetContainer, tailLines, false)
 		if err != nil {
-			ev.Logs = fmt.Sprintf("(日志采集失败：%v", err)
+			ev.Logs = fmt.Sprintf("(容器 %s 日志采集失败：%v", targetContainer, err)
 		} else {
 			ev.Logs = logs
 		}
@@ -59,15 +65,14 @@ func (c *Collector) Collect(ctx context.Context, pod *corev1.Pod, tailLines int6
 	return ev, nil
 }
 
-func (c *Collector) fetchPodLogs(ctx context.Context, pod *corev1.Pod, tailLines int64, previous bool) (string, error) {
+func (c *Collector) fetchPodLogs(ctx context.Context, pod *corev1.Pod, containerName string, tailLines int64, previous bool) (string, error) {
 	opts := &corev1.PodLogOptions{
 		TailLines: &tailLines,
 		Previous:  previous,
 	}
 
-	// 如果 Pod 有多个容器，默认取第一个容器（后续可扩展为精准定位故障容器名）
-	if len(pod.Spec.Containers) > 0 {
-		opts.Container = pod.Spec.Containers[0].Name
+	if containerName != "" {
+		opts.Container = containerName
 	}
 
 	req := c.Clientset.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, opts)

@@ -42,28 +42,28 @@ import (
 )
 
 // detectPodFault 检查 Pod 的所有容器状态，返回命中的故障类型；正常则返回空字符串
-func detectPodFault(pod *corev1.Pod) string {
+func detectPodFault(pod *corev1.Pod) (string, string) {
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Waiting != nil {
 			// 1. 检查正在等待启动的异常（如 CrashLoopBackOff, ImagePullBackOff）
 			switch cs.State.Waiting.Reason {
 			case "CrashLoopBackOff":
-				return "CrashLoopBackOff"
+				return "CrashLoopBackOff", cs.Name
 			case "ImagePullBackOff", "ErrImagePull":
-				return "ImagePullBackOff"
+				return "ImagePullBackOff", cs.Name
 			}
 		}
 
 		// 2. 检查当前或上一次终止的原因（如 OOMKilled）
 		if cs.State.Terminated != nil && cs.State.Terminated.Reason == "OOMKilled" {
-			return "OOMKilled"
+			return "OOMKilled", cs.Name
 		}
 
 		if cs.LastTerminationState.Terminated != nil && cs.LastTerminationState.Terminated.Reason == "OOMKilled" {
-			return "OOMKilled"
+			return "OOMKilled", cs.Name
 		}
 	}
-	return ""
+	return "", ""
 }
 
 // containsFault 判断检测到的故障是否在策略配置的 FaultTypes 列表中
@@ -258,7 +258,7 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			continue
 		}
 
-		fault := detectPodFault(pod)
+		fault, containerName := detectPodFault(pod)
 		if fault == "" || !containsFault(policy.Spec.FaultTypes, fault) {
 			continue
 		}
@@ -271,6 +271,7 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			logger.Info(
 				"跳过异常 Pod",
 				"pod", pod.Name,
+				"container", containerName,
 				"fault", fault,
 				"reason", reason,
 			)
@@ -282,13 +283,14 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		var evidence *collector.Evidence
 		if r.Collector != nil {
 			var err error
-			evidence, err = r.Collector.Collect(ctx, pod, 50)
+			evidence, err = r.Collector.Collect(ctx, pod, containerName, 50)
 			if err != nil {
-				logger.Error(err, "采集故障现场出错", "pod", pod.Name)
+				logger.Error(err, "采集故障现场出错", "pod", pod.Name, "container", containerName)
 			} else {
 				logger.Info(
 					"已采集故障现场",
 					"pod", pod.Name,
+					"container", containerName,
 					"eventCount", len(evidence.Events),
 					"logs", evidence.Logs,
 					"events", evidence.Events,
@@ -299,7 +301,7 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		// 真正执行自愈动作
 		result, err := r.Healer.Execute(ctx, policy.Spec.Action, pod)
 		if err != nil {
-			logger.Error(err, "自愈执行失败", "pod", pod.Name, "action", policy.Spec.Action)
+			logger.Error(err, "自愈执行失败", "pod", pod.Name, "container", containerName, "action", policy.Spec.Action)
 			metrics.HealActionTotal.WithLabelValues(policy.Name, policy.Namespace, fault, policy.Spec.Action, "error").Inc()
 			continue
 		}
@@ -308,6 +310,7 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			"自愈执行成功",
 			"policy", policy.Name,
 			"pod", pod.Name,
+			"container", containerName,
 			"targetKey", targetKey,
 			"fault", fault,
 			"result", result,
@@ -316,13 +319,14 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 
 		// 拼装诊断报告并推送告警（告警失败不影响后续更新 Status）
 		report := &notifier.Report{
-			PolicyName:   policy.Name,
-			Namespace:    policy.Namespace,
-			PodName:      pod.Name,
-			TargetKey:    targetKey,
-			FaultType:    fault,
-			ActionResult: result,
-			Timestamp:    now,
+			PolicyName:    policy.Name,
+			Namespace:     policy.Namespace,
+			PodName:       pod.Name,
+			ContainerName: containerName,
+			TargetKey:     targetKey,
+			FaultType:     fault,
+			ActionResult:  result,
+			Timestamp:     now,
 		}
 
 		if evidence != nil {
@@ -330,21 +334,22 @@ func (r *HealPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 			report.Events = evidence.Events
 		}
 
-		// 如果开启了大模型摘要，调用扩展口
+		// 只要开启了大模型摘要，无论是否配置 Webhook 都执行分析并打印日志
 		if policy.Spec.EnableLLMSummary && r.Analyzer != nil {
 			if summary, err := r.Analyzer.Summarize(ctx, report); err != nil {
-				logger.Error(err, "生成大模型摘要失败，降级跳过", "pod", pod.Name)
+				logger.Error(err, "生成大模型摘要失败，降级跳过", "pod", pod.Name, "container", containerName)
 			} else {
 				report.LLMSummary = summary
-				logger.Info("AI 根因分析完成", "pod", pod.Name, "summary", summary)
+				logger.Info("AI 根因分析完成", "pod", pod.Name, "container", containerName, "summary", summary)
 			}
 		}
 
+		// 如果配置了 Webhook，再推送完整报告（告警失败不影响更新 Status）
 		if policy.Spec.WebhookURL != "" && r.Notifier != nil {
 			if err := r.Notifier.Send(ctx, policy.Spec.WebhookURL, report); err != nil {
 				logger.Error(err, "发送 Webhook 告警失败", "url", policy.Spec.WebhookURL)
 			} else {
-				logger.Info("告警报告已推送成功", "url", policy.Spec.WebhookURL, "pod", pod.Name)
+				logger.Info("告警报告已推送成功", "url", policy.Spec.WebhookURL, "pod", pod.Name, "container", containerName)
 			}
 		}
 

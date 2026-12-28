@@ -66,6 +66,9 @@ spec:
         image: controller:latest
         imagePullPolicy: IfNotPresent
         name: manager
+        envFrom:
+          - configMapRef:
+              name: llm-config
         ports:
         - containerPort: 8081
           name: health

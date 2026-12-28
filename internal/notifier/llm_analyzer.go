@@ -115,12 +115,14 @@ func buildPrompt(report *Report) string {
 	}
 	return fmt.Sprintf(
 		"Pod: %s (Namespace: %s)\n"+
+			"Container: %s\n"+
 			"故障类型：%s\n"+
 			"已执行自愈动作：%s\n\n"+
 			"最近 Events：\n%s\n\n末尾"+
 			"Logs：\n%s",
 		report.PodName,
 		report.Namespace,
+		report.ContainerName,
 		report.FaultType,
 		report.ActionResult,
 		strings.Join(events, "\n"),

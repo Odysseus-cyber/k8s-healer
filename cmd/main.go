@@ -207,7 +207,7 @@ func main() {
 		Scheme:    mgr.GetScheme(),
 		Healer:    healer.New(mgr.GetClient()),
 		Collector: collector.New(clientse),
-		Notifier:  notifier.NewWebhookNotifier(),
+		Notifier:  notifier.NewDingTalkNotifier(),
 		Analyzer:  analyzer,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "healpolicy")

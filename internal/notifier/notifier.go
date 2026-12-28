@@ -11,16 +11,17 @@ import (
 
 // Report 结构化故障诊断报告（发给 Webhook 的最终 JSON 载荷）
 type Report struct {
-	PolicyName   string    `json:"policyName"`
-	Namespace    string    `json:"namespace"`
-	PodName      string    `json:"podName"`
-	TargetKey    string    `json:"targetKey"`
-	FaultType    string    `json:"faultType"`
-	ActionResult string    `json:"actionResult"`
-	Logs         string    `json:"logs"`
-	Events       []string  `json:"events"`
-	LLMSummary   string    `json:"llmSummary"`
-	Timestamp    time.Time `json:"timestamp"`
+	PolicyName    string    `json:"policyName"`
+	Namespace     string    `json:"namespace"`
+	PodName       string    `json:"podName"`
+	ContainerName string    `json:"containerName"`
+	TargetKey     string    `json:"targetKey"`
+	FaultType     string    `json:"faultType"`
+	ActionResult  string    `json:"actionResult"`
+	Logs          string    `json:"logs"`
+	Events        []string  `json:"events"`
+	LLMSummary    string    `json:"llmSummary"`
+	Timestamp     time.Time `json:"timestamp"`
 }
 
 // Notifier 告警推送接口（后续可扩展钉钉、飞书、Slack 等实现）

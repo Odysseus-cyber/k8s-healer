@@ -136,7 +136,7 @@ make uninstall
 
 ## 项目实施中所遇到的问题与解决方案
 
-详见 docs/M1-6
+详见项目仓库: [docs/M1-6](./docs/)
 
 ## 项目所存在的问题及后续改进规划
 
@@ -154,4 +154,4 @@ make uninstall
 后续准备，单独开发一个平台，来实现数据面和控制面解耦合，将需要网络访问的业务功能，移至数据面异步执行，控制面专注 Reconcile 逻辑，使得网络访问业务不影响 Reconcile 核心业务。
 ## 许可证
 
-本项目基于 Apache License 2.0 开源协议发布
+本项目基于 [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0) 开源协议发布

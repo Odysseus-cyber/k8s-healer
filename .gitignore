@@ -31,3 +31,6 @@ go.work
 
 # MacOS
 .DS_Store
+
+# docker buildx
+k8s-healer:v0.2.0.tar

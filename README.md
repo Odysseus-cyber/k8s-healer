@@ -59,7 +59,8 @@ flowchart LR
 make generate
 make manifests
 
-# 2. 构建容器镜像（按目标节点架构选择 linux/amd64 或 linux/arm64）
+# 2. 构建容器镜像（按目标节点架构选择 linux/amd64 或 linux/arm64），
+# 可以通过 kubectl get nodes -o wide 确认架构
 # vX.X.X: 自定义版本号，若不指定默认为 latest，可能会触发 docker hub 镜像拉取
 docker buildx build --platform linux/arm64 -t k8s-healer:vX.X.X -- load .
 ```
@@ -73,18 +74,31 @@ docker buildx build --platform linux/arm64 -t k8s-healer:vX.X.X -- load .
 make install
 
 # 2. 本地启动控制器（按需注入 LLM 与钉钉Bot 环境变量）
-LLM_BASE_URL=http://127.0.0.1:11434/v1 \
+LLM_BASE_URL=http://192.168.1.153:11434/v1 \
 LLM_MODEL=gemma3:1b \
 go run ./cmd/main.go --metrics-bind-address=:8090 --metrics-secure=false
 ```
 
 #### 方式二：集群内部署
 
-1. 将镜像推送至私有/共有仓库，或通过 `docker save` + `ctr -n k8s.io images import` 离线导入集群节点。
+1. 将镜像推送至私有/共有仓库拉取，或通过 `docker save` 到出 `tar` 包+ `scp` 全量传至 `Worker` 节点。
+2. 先用`kubectl get nodes -o wide` 确认集群底层运行时是用的 `containerd://...` 还是 `docker://...`。
 
-2. 如需在集群内启动 AI 分析或钉钉Bot，在 `config/manager/manager.yaml` 中配置 `LLM_BASE_RUL` 、`LLM_MODEL` 等环境变量（敏感密钥建议通过 Secret 引用）。
+如果是`containerd`，使用：
+```bash
+ctr -n k8s.io images import /tmp/k8s-healer:vX.X.X.tar
+ctr -n k8s.io images ls | grep k8s-healer
+```
+如果是`docker`，使用：
+```bash
+docker load -i /tmp/k8s-healer:vX.X.X.tar
+docker images | grep k8s-healer
+```
+将`tar`包离线导入集群节点。
 
-3. 执行部署并查看控制控制日志：
+3. 如需在集群内启动 AI 分析或钉钉Bot，在 
+[config/manager/](./config/manager/) 中配置 `LLM_BASE_RUL` 、`LLM_MODEL` 等环境变量（敏感密钥建议通过 Secret 引用）。
+4. 执行部署并查看控制控制日志：
 
 ```bash
 make deploy IMG=k8s-healer:vX.X.X

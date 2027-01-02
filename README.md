@@ -1,135 +1,157 @@
-# k8s-healer
-// TODO(user): Add simple overview of use/purpose
+# 项目名称
 
-## Description
-// TODO(user): An in-depth paragraph about your project and overview of use
+## K8s-Healer
 
-## Getting Started
+基于 Kubebuilder 开发的 Kubernetes 智能故障巡检与自愈 Operator。通过 CRD （自定义资源对象）`HealPolicy` 监听集群内异常 Pod，自动完成 **现场取证（日志 + 事件） -> 防抖熔断自愈 -> AI 根因分析 + 告警推送** 的运维闭环。
 
-### Prerequisites
-- go version v1.24.6+
-- docker version 17.03+.
-- kubectl version v1.11.3+.
-- Access to a Kubernetes v1.11.3+ cluster.
+## 功能特性
 
-### To Deploy on the cluster
-**Build and push your image to the location specified by `IMG`:**
+1. **事件驱动巡检**： 通过 CRD 扩展 K8s API (`HealPolicy`)，结合 List-Watch 机制按 Namespace 策略监听容器的 `CrashLoopBackOff`、`OOMKilled`、`ImagePullBackOff` 等异常状态。
 
-```sh
-make docker-build docker-push IMG=<some-registry>/k8s-healer:tag
+2. **故障现场留存**： 在执行自愈动作前自动采集故障现场，优先提取崩溃前（`Previous`）容器末尾日志及关联的 Pod `Events`。
+
+3. **防抖熔断与防雪崩**： 支持 `DeletePod`、`NotifyOnly` 等响应动作；按 `OwnerReference` 与 `UID` 聚合累计键，并将冷却窗口与最大重试次数持久化至 `Status`，避免 Deployment 重建 Pod 换名引发循环删建与告警风暴。
+
+4. **告警推送与 AI 根因摘要**: 面向接口解耦通知与分析层，支持钉钉群机器人与通用 Webhook；支持对接 OpenAI 兼容接口及本地 Ollama 生成中文根因分析与处理建议，内置超时降级保护。
+
+5. **可观测性与生产规范**： 暴露 Prometheus 自定义指标（统计自愈、冷却及熔断次数），配置最小权限 RBAC、Finalizer 资源优雅清理、Leader Election 选主与健康探针。
+
+## 系统主要结构
+
+```mermaid
+flowchart LR
+	User["运维人员"] --> |"apply HealPolicy"| API["K8s API Server<br/>(策略 / Pod / 日志 / 事件)"]
+	API <--> |"Watch · 采集 · 自愈 · 状态"| Op["k8s-healer Operator"]
+	Op -->|"根因分析"| LLM["LLM<br/>(Ollama / OpenAI 兼容 API)"]
+	Op -->|"告警推送好"| Notify["钉钉 / Webhook"]
+	Prom["Prometheus"] --> |"抓取指标"| Op
 ```
 
-**NOTE:** This image ought to be published in the personal registry you specified.
-And it is required to have access to pull the image from the working environment.
-Make sure you have the proper permission to the registry if the above commands don’t work.
 
-**Install the CRDs into the cluster:**
+## 目录主要结构
 
-```sh
+1. **api/v1alpha1/**: CRD 结构体定义（`HealPolicy`），无业务依赖。
+
+2. **cmd/main.go**: 程序入口与依赖注入组装。
+
+3. **internal/controller/**: 核心调谐状态机、事件监听与防抖熔断逻辑。
+
+4. **internal/collector/**: 基于 client-go 采集故障 Pod 日志与 Events。
+
+5. **internal/healer/**: 自愈动作执行器（如 DeletePod、NotifyOnly）。
+
+6. **internal/notifier/**: `Notifier`(钉钉/Webhook) 与 `Analyzer`(Ollama/LLM) 扩展接口及实现。
+
+7. **internal/metrics/**: Prometheus 自定义监控指标定义。
+
+## 快速开始
+### 依赖检查
+
+1. Go: 1.22 及以上版本
+2. Kubernetes 集群：1.24+（支持 Kind、本地虚拟机或标准集群）与 kubectl
+3. Docker: 用于构建多架构镜像
+4. Ollama（可选）：如需开启本地大模型根因分析，需提前拉取模型（如 ollama pull gemma3:1b）
+
+### 构建
+
+```bash
+# 1. 生成 DeepCopy 代码、CRD 与 RBAC 清单
+make generate
+make manifests
+
+# 2. 构建容器镜像（按目标节点架构选择 linux/amd64 或 linux/arm64）
+# vX.X.X: 自定义版本号，若不指定默认为 latest，可能会触发 docker hub 镜像拉取
+docker buildx build --platform linux/arm64 -t k8s-healer:vX.X.X -- load .
+```
+
+### 运行
+
+#### 方式一：本地开发调试
+
+```
+# 1. 将 CRD 安装至当前 kubeconfig 指向的集群
 make install
+
+# 2. 本地启动控制器（按需注入 LLM 与钉钉Bot 环境变量）
+LLM_BASE_URL=http://127.0.0.1:11434/v1 \
+LLM_MODEL=gemma3:1b \
+go run ./cmd/main.go --metrics-bind-address=:8090 --metrics-secure=false
 ```
 
-**Deploy the Manager to the cluster with the image specified by `IMG`:**
+#### 方式二：集群内部署
 
-```sh
-make deploy IMG=<some-registry>/k8s-healer:tag
+1. 将镜像推送至私有/共有仓库，或通过 `docker save` + `ctr -n k8s.io images import` 离线导入集群节点。
+
+2. 如需在集群内启动 AI 分析或钉钉Bot，在 `config/manager/manager.yaml` 中配置 `LLM_BASE_RUL` 、`LLM_MODEL` 等环境变量（敏感密钥建议通过 Secret 引用）。
+
+3. 执行部署并查看控制控制日志：
+
+```bash
+make deploy IMG=k8s-healer:vX.X.X
+kubectl logs -n k8s-healer-system deploy/k8s-healer-controller-manager -f
 ```
 
-> **NOTE**: If you encounter RBAC errors, you may need to grant yourself cluster-admin
-privileges or be logged in as admin.
+## 使用指南
 
-**Create instances of your solution**
-You can apply the samples (examples) from the config/sample:
+### 1. 创建自愈策略
+在目标业务命名空间下创建 `HealPolicy` 资源（例如 `healpolicy-demo.yaml`）
 
-```sh
-kubectl apply -k config/samples/
+```yaml
+apiVersion: healer.ops.io/v1alpha1
+kind: HealPolicy
+metadata:
+  name: demo-policy
+  namespace: default
+spec:
+  enabled: true
+  faultTypes:
+    - CrashLoopBackOff
+    - OOMKilled
+    - ImagePullBackOff
+  action: DeletePod      # 可选：NotifyOnly | DeletePod
+  cooldownSeconds: 60    # 同一故障目标的冷却窗口（秒）
+  maxRetries: 3          # 最大连续自愈次数，超限后熔断
+  webhookURL: ""         # 钉钉Bot Webhook URL
+  enableLLMSummary: true # 是否开启大模型根因摘要
 ```
 
->**NOTE**: Ensure that the samples has default values to test it out.
+应用策略并查看运行状态：
 
-### To Uninstall
-**Delete the instances (CRs) from the cluster:**
-
-```sh
-kubectl delete -k config/samples/
+```bash
+kubectl apply -f healpolicy-demo.yaml
+kubectl -n default get healpolicy
 ```
 
-**Delete the APIs(CRDs) from the cluster:**
+### 2. 暂停与卸载
 
-```sh
+```bash
+# 临时暂停某条策略
+kubectl -n default patch healpolicy demo-policy --type=merge -p '{"spec":{"enabled":false}}'
+
+# 彻底卸载（注意：因包含 Finalizer, 请先删除所有 HealPolicyu 实例再卸载控制器）
+kubectl delete healpolicy --all -A
+make undeploy
 make uninstall
 ```
 
-**UnDeploy the controller from the cluster:**
+## 项目实施中所遇到的问题与解决方案
 
-```sh
-make undeploy
-```
+详见 docs/M1-6
 
-## Project Distribution
+## 项目所存在的问题及后续改进规划
 
-Following the options to release and provide this solution to the users.
+1. 未运用 Lable 和 Field 字段优化 List&Watch 与 API Server 之间的通信和反序列化开销；
 
-### By providing a bundle with all YAML files
+2. 未运用 DeltaTransform 来优化 Infromer 与 cache.Store 之间的内存开销；
 
-1. Build the installer for the image built and published in the registry:
+3. 未运用 Predicate 来优化 EventHandler 与 WorkQueue 之间的作业开销；
 
-```sh
-make build-installer IMG=<some-registry>/k8s-healer:tag
-```
+4. 未运用 FieldIndex 来优化 Worker 与 cache.Store 之间的 Query 和 Deepcopy 开销。
 
-**NOTE:** The makefile target mentioned above generates an 'install.yaml'
-file in the dist directory. This file contains all the resources built
-with Kustomize, which are necessary to install this project without its
-dependencies.
+5. 本项目 Reconcile 中包含 Webhook 和 模型调用功能，涉及外部网络访问，因此不适用于大规模集群，因为可能会因为网络的不稳定而导致 Reconcile 堆积阻塞无法及时完成调谐作业。
 
-2. Using the installer
 
-Users can just run 'kubectl apply -f <URL for YAML BUNDLE>' to install
-the project, i.e.:
+后续准备，单独开发一个平台，来实现数据面和控制面解耦合，将需要网络访问的业务功能，移至数据面异步执行，控制面专注 Reconcile 逻辑，使得网络访问业务不影响 Reconcile 核心业务。
+## 许可证
 
-```sh
-kubectl apply -f https://raw.githubusercontent.com/<org>/k8s-healer/<tag or branch>/dist/install.yaml
-```
-
-### By providing a Helm Chart
-
-1. Build the chart using the optional helm plugin
-
-```sh
-kubebuilder edit --plugins=helm/v2-alpha
-```
-
-2. See that a chart was generated under 'dist/chart', and users
-can obtain this solution from there.
-
-**NOTE:** If you change the project, you need to update the Helm Chart
-using the same command above to sync the latest changes. Furthermore,
-if you create webhooks, you need to use the above command with
-the '--force' flag and manually ensure that any custom configuration
-previously added to 'dist/chart/values.yaml' or 'dist/chart/manager/manager.yaml'
-is manually re-applied afterwards.
-
-## Contributing
-// TODO(user): Add detailed information on how you would like others to contribute to this project
-
-**NOTE:** Run `make help` for more information on all potential `make` targets
-
-More information can be found via the [Kubebuilder Documentation](https://book.kubebuilder.io/introduction.html)
-
-## License
-
-Copyright 2026.
-
-Licensed under the Apache License, Version 2.0 (the "License");
-you may not use this file except in compliance with the License.
-You may obtain a copy of the License at
-
-    http://www.apache.org/licenses/LICENSE-2.0
-
-Unless required by applicable law or agreed to in writing, software
-distributed under the License is distributed on an "AS IS" BASIS,
-WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-See the License for the specific language governing permissions and
-limitations under the License.
-
+本项目基于 Apache License 2.0 开源协议发布

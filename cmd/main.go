@@ -202,6 +202,7 @@ func main() {
 		analyzer = notifier.NewLLMAnalyzer(baseURL, os.Getenv("LLM_API_KEY"), model)
 		setupLog.Info("已启用大模型根因分析器", "baseURL", baseURL, "model", model)
 	}
+
 	if err := (&controller.HealPolicyReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
